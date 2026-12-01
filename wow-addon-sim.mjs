@@ -500,6 +500,7 @@ console.log(`  Surface: ${actualSurface ? path.basename(actualSurface) : 'none (
 
 const stubCode = buildStubCode();
 let fullProgram = PREAMBLE + '\n' + stubCode + '\n';
+fullProgram += 'SIM_ADDON_NAMESPACE = {}\n';
 
 // if --strict: append strict stubs that override permissive ones
 if (strictMode) {
@@ -538,7 +539,7 @@ for (const file of toc.files) {
     const code = fs.readFileSync(filePath, 'utf8');
     // wrap in a vararg function so `...` works at file scope (WoW addons get (name, nsTable))
     // pcall catches errors without crashing the sim
-    const wrapped = `sim_pcall(function(...) ${code} end, ${JSON.stringify(toc.meta.Title || path.basename(addonDir))}, nil)`;
+    const wrapped = `sim_pcall(function(...) ${code} end, ${JSON.stringify(toc.meta.Title || path.basename(addonDir))}, SIM_ADDON_NAMESPACE)`;
     status = lauxlib.luaL_dostring(L, fengari.to_luastring(wrapped));
     if (status !== lua.LUA_OK) {
         const err = lua.lua_tostring(L, -1);
