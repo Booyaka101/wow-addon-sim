@@ -87,8 +87,10 @@ local function strict_create_frame(kind, name, parent, template)
     f.TitleText = { SetText = function() end, SetTextColor = function() end }
     f.SetText = function(self, t) self._buttontext = t end
     f.GetText = function(self) return self._buttontext end
-    f.Enable = function() end
-    f.Disable = function() end
+    f.SetEnabled = function(self, enabled) self._enabled = not not enabled end
+    f.IsEnabled = function(self) return self._enabled ~= false end
+    f.Enable = function(self) self:SetEnabled(true) end
+    f.Disable = function(self) self:SetEnabled(false) end
 
     local valid_scripts = get_valid_scripts(f._kind)
 
@@ -520,13 +522,13 @@ C_AuctionHouse.ReplicateItems = function()
 end
 C_AuctionHouse.GetNumReplicateItems = function() return #SIM_AH_ROWS end
 C_AuctionHouse.GetReplicateItemInfo = function(i)
-    local r = SIM_AH_ROWS[i]
+    local r = SIM_AH_ROWS[i + 1]
     if not r then return nil end
     return nil, nil, r.count, nil, nil, nil, nil, nil, nil, r.buyout,
            nil, nil, nil, nil, nil, nil, r.itemID, true
 end
 C_AuctionHouse.GetReplicateItemLink = function(i)
-    local r = SIM_AH_ROWS[i]
+    local r = SIM_AH_ROWS[i + 1]
     if not r then return nil end
     return ("|cffffffff|Hitem:%d::::::::120::::|h[Sim Item %d]|h|r"):format(r.itemID, r.itemID)
 end
@@ -590,6 +592,10 @@ function sim_run_ah_scan()
     SimAH.populate(SimAH.seed)
     sim_fire_event("AUCTION_HOUSE_SHOW")
     for i = 1, 80 do sim_tick_onupdate(10) end
+    local first=ForeverSniperDB.book[1529]
+    if not first or first.s[2]~=500000 then
+        SIM_ERRORS[#SIM_ERRORS+1]="AH SCAN: missed the cheapest listing in replicate row zero"
+    end
     sim_fire_event("AUCTION_HOUSE_CLOSED")
     -- pass 2: nothing present; after the polite window the addon must fetch
     SimAH.clear()
@@ -622,6 +628,30 @@ end
 
 -- pass 3 of the ah scenario: the live browse sweep must learn and snipe
 function sim_run_browse_sweep()
+    -- This scenario exercises discovery and validation, not TSM import. Model
+    -- the verified sale-volume feed and keyed client responses at that boundary.
+    local refs = { [4338]=10000, [828]=10000, [3827]=10000, [7777]=10000, [9999]=10000 }
+    ForeverSniperTSM.reference = function(id) return refs[id], "scenario realm reference" end
+    ForeverSniperTSM.sales = function(id)
+        if not refs[id] then return nil, "no sales coverage" end
+        return {daily=1000,rate=0.3,region="sim",stamp=time()}
+    end
+    GetMoney=function() return 1000000 end
+    C_Item.GetItemCount=function() return 0 end
+    C_AuctionHouse.HasSearchResults=function() return false end
+    C_AuctionHouse.GetItemKeyInfo=function(key) return {isCommodity=(SimMaxStack[key.itemID] or 20)>1} end
+    local db=ForeverSniperDB
+    -- Two real, spaced observations are required before owned-price alerts.
+    db.book[4338]={s={time()-180,10000,time()-90,10000},lastSeen=time()-90}
+    db.vendorVerified={["5555"]=600,["9999"]=30000}
+    SimAH.depth={
+        [4338]={{itemID=4338,unitPrice=5000000,quantity=50}},
+        [5555]={{itemID=5555,unitPrice=450,quantity=3}},
+        [3827]={{itemID=3827,unitPrice=2000,quantity=1},{itemID=3827,unitPrice=10000,quantity=8999}},
+        [7777]={{itemID=7777,unitPrice=5000,quantity=3},{itemID=7777,unitPrice=10000,quantity=7}},
+    }
+    C_AuctionHouse.HasFullCommoditySearchResults=function(id) return SimAH.depth[id]~=nil end
+    C_AuctionHouse.GetNumCommoditySearchResults=function(id) return #(SimAH.depth[id] or {}) end
     SimAH.browseRows = {
         { itemKey = { itemID = 1529 }, minPrice = 500000, totalQuantity = 12 },
         { itemKey = { itemID = 4338 }, minPrice = 5000000, totalQuantity = 50 },
@@ -644,19 +674,34 @@ function sim_run_browse_sweep()
     end
     -- someone lists 4338 at a fifth of market; a gray-quality item at a deal
     -- price; and a flooded market deal - only the first may alert
-    SimAH.browseRows[2].minPrice = 1500000 -- the deal drop: 15g vs 50g market (70% off)
+    SimAH.browseRows[2].minPrice = 1500
+    SimAH.depth[4338]={{itemID=4338,unitPrice=1500,quantity=10},{itemID=4338,unitPrice=10000,quantity=40}}
     SimAH.browseRows[4].minPrice = 1500000 -- the uncached item drops too: defers, then fires
     SimAH.browseRows[#SimAH.browseRows + 1] =
         { itemKey = { itemID = 828 }, minPrice = 5000, totalQuantity = 5 }    -- gray: gated
     SimAH.browseRows[#SimAH.browseRows + 1] =
-        { itemKey = { itemID = 3827 }, minPrice = 20000, totalQuantity = 9000 } -- flooded: gated
+        { itemKey = { itemID = 3827 }, minPrice = 2000, totalQuantity = 9000 } -- one cheap unit, crowded higher tiers
     SimAH.browseRows[#SimAH.browseRows + 1] =
-        { itemKey = { itemID = 5555 }, minPrice = 45000, totalQuantity = 30 }  -- under vendor: VENDOR deal
+        { itemKey = { itemID = 5555 }, minPrice = 450, totalQuantity = 30 }  -- under verified merchant payout
     SimAH.browseRows[#SimAH.browseRows + 1] =
         { itemKey = { itemID = 7777 }, minPrice = 5000, totalQuantity = 10 }  -- deal, uncached first (deferred)
     SimAH.browseRows[#SimAH.browseRows + 1] =
         { itemKey = { itemID = 9999 }, minPrice = 5000, totalQuantity = 4 }  -- deal BUT non-stackable: must stay silent
-    for i = 1, 40 do sim_tick_onupdate(10) end -- next sweep must catch it
+    local triedSell=false
+    SimBags[0][1]={id=4338,count=50}
+    for i = 1, 360 do
+        sim_tick_onupdate(10)
+        if not triedSell then
+            for _,fr in ipairs(SIM_FRAMES) do
+                if fr.fs and fr.fs._text=="SELL" and fr:GetParent().itemID==4338 and fr._scripts.OnClick then
+                    triedSell=true
+                    sim_pcall(fr._scripts.OnClick,fr)
+                    break
+                end
+            end
+        end
+    end
+    if not triedSell then SIM_ERRORS[#SIM_ERRORS+1]="BROWSE SWEEP: validated market offer never reached SELL row" end
     -- click the alerted popup row: exercises searchListing -> SendSearchQuery
     -- (sorts validation) and the keyed result readers via printPending
     for _, fr in ipairs(SIM_FRAMES) do
@@ -668,8 +713,8 @@ function sim_run_browse_sweep()
     for i = 1, 10 do sim_tick_onupdate(10) end -- let the search results land
 -- a flip sold: the mail arrives, the mint must count it as REALIZED
     SimMailbox[1] = { itemName = "Sim4338", quantity = 50, sale = 260000000, deposit = 500000, cut = 13000000 }
--- toggle the deal feed: rows must build, fill and hide without errors;
-    -- with a seeded bag, the SELL button must post at the learned market
+    -- Exercise SELL for the actual market offer. This client has no native
+    -- sell-form fixture; preparing the sale must fail closed, never post.
     SimBags[0][1] = { id = 4338, count = 50 }
     SimBags[0][2] = { id = 5555, count = 30 }
     SimBags[0][3] = { id = 7777, count = 10 }
@@ -678,12 +723,6 @@ function sim_run_browse_sweep()
     if SlashCmdList and SlashCmdList["FOREVERSNIPER"] then
         SlashCmdList["FOREVERSNIPER"]("feed")
         for i = 1, 5 do sim_tick_onupdate(10) end
-        for _, fr in ipairs(SIM_FRAMES) do
-            if fr.fs and fr.fs._text == "SELL" and fr._scripts and fr._scripts.OnClick then
-                sim_pcall(fr._scripts.OnClick, fr)
-                break
-            end
-        end
         for i = 1, 3 do sim_tick_onupdate(10) end
         SlashCmdList["FOREVERSNIPER"]("feed")
         -- seed bags + a paid position BEFORE portfolio reads them
@@ -710,8 +749,8 @@ function sim_run_browse_sweep()
     if undercuts == 0 then
         SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: the undercut guard did not fire on the overpriced listing"
     end
-    if #SimPosted == 0 then
-        SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: the SELL button did not post the flip"
+    if #SimPosted ~= 0 then
+        SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: preparing a sale must not post it"
     end
     sim_fire_event("AUCTION_HOUSE_CLOSED")
     local internal = ForeverSniperDB and ForeverSniperDB.errors or {}
@@ -734,15 +773,15 @@ function sim_run_browse_sweep()
     if joined:match("market:9999") then
         SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: the non-stackable MARKET deal fired - stackables-only mode broken"
     end
-    if not joined:match("vendor:9999") then
-        SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: the non-stackable VENDOR flip did not fire - guaranteed profit must alert"
+    if joined:match(":9999") or joined:match(":3827") then
+        SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: an individual listing or overhang bypassed live validation"
     end
     if joined:match(":828") then
         SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: the gray item must be gated out"
     end
     local vendorDeals = (ForeverSniperDB and ForeverSniperDB.stats and ForeverSniperDB.stats.vendorDeals) or 0
-    if vendorDeals ~= 2 then
-        SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: vendor flip count wrong (" .. vendorDeals .. ", expected 2: stackable + non-stackable)"
+    if vendorDeals < 1 then
+        SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: no verified vendor deal recorded"
     end
     print("  [browse] sweep done: " .. deals .. " deal(s) fired (" .. vendorDeals .. " vendor)")
 
@@ -756,8 +795,9 @@ function sim_run_browse_sweep()
         SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: /fsn portfolio printed nothing"
     end
     local sales = (ForeverSniperDB and ForeverSniperDB.stats and ForeverSniperDB.stats.sales) or 0
-    if sales == 0 then
-        SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: the mailbox mint missed the sold-auction mail"
+    local mail = ForeverSniperDB and ForeverSniperDB.mailboxSnapshot
+    if not mail or mail.count~=1 or mail.proceeds~=247500000 or sales~=0 then
+        SIM_ERRORS[#SIM_ERRORS + 1] = "BROWSE SWEEP: mailbox must report attached proceeds, not realized profit"
     end
 end
 
@@ -792,7 +832,11 @@ C_AuctionHouse.SendSearchQuery = function(key, sorts, separate)
     local ok, msg = validSorts(sorts)
     if not ok then SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: SendSearchQuery: " .. msg end
     SimAH.searchKey = key
-    C_Timer.After(0.1, function() sim_fire_event("ITEM_SEARCH_RESULTS_UPDATED") end)
+    C_Timer.After(0.1, function()
+        if SimAH.depth and SimAH.depth[key.itemID] then
+            sim_fire_event("COMMODITY_SEARCH_RESULTS_UPDATED",key.itemID)
+        else sim_fire_event("ITEM_SEARCH_RESULTS_UPDATED",key) end
+    end)
     return true
 end
 local rawBrowseQuery = C_AuctionHouse.SendBrowseQuery
@@ -820,6 +864,7 @@ C_AuctionHouse.GetCommoditySearchResultInfo = function(itemID, i)
         SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: GetCommoditySearchResultInfo(itemID, index) - this client requires the item id"
         return nil
     end
+    if SimAH.depth then return (SimAH.depth[itemID] or {})[i] end
     return SimAH.commodityRows[i or 1]
 end
 
@@ -989,7 +1034,11 @@ GetInboxNumItems = function() return #SimMailbox end
 GetInboxInvoiceInfo = function(i)
     local m = SimMailbox[i]
     if not m then return nil end
-    return "seller", m.itemName, m.quantity, m.sale, m.deposit, m.cut
+    return "seller", m.itemName, "SimBuyer", m.sale, m.sale, m.deposit, m.cut
+end
+GetInboxHeaderInfo = function(i)
+    local m = SimMailbox[i]
+    if m then return nil,nil,"Auction House","Auction successful",m.sale+m.deposit-m.cut end
 end
 
 -- cancel emulation: the cancel cannon's action
