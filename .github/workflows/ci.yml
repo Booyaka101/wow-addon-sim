@@ -17,6 +17,8 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm install
+      - name: unit and fuzzer tests
+        run: npm test
       - name: checkout sibling addons
         run: |
           git clone https://github.com/Booyaka101/whyhidden ../whyhidden

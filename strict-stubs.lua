@@ -331,16 +331,19 @@ local rawtostring, rawtonumber, rawtype = tostring, tonumber, type
 SimSecret = {}
 
 local SECRET_META = {}
-SECRET_META.__index = nil
-function SECRET_META.__tostring(s) return s.__display end
+function SECRET_META.__tostring(s) return rawget(s, "__display") end
 function SECRET_META.__concat(a, b)
-    local l = SimSecret.is(a) and a.__display or rawtostring(a)
-    local r = SimSecret.is(b) and b.__display or rawtostring(b)
+    local l = SimSecret.is(a) and rawget(a, "__display") or rawtostring(a)
+    local r = SimSecret.is(b) and rawget(b, "__display") or rawtostring(b)
     return SimSecret.mark(l .. r)
 end
-local function secret_arith()
-    error("attempt to perform arithmetic on a secret value", 2)
+local function secret_forbid(action)
+    return function()
+        error("attempt to " .. action .. " a secret value", 2)
+    end
 end
+local secret_arith = secret_forbid("perform arithmetic on")
+local secret_compare = secret_forbid("compare")
 SECRET_META.__add = secret_arith
 SECRET_META.__sub = secret_arith
 SECRET_META.__mul = secret_arith
@@ -348,6 +351,12 @@ SECRET_META.__div = secret_arith
 SECRET_META.__mod = secret_arith
 SECRET_META.__pow = secret_arith
 SECRET_META.__unm = secret_arith
+SECRET_META.__lt = secret_compare
+SECRET_META.__le = secret_compare
+SECRET_META.__len = secret_forbid("get length of")
+SECRET_META.__call = secret_forbid("call")
+SECRET_META.__index = secret_forbid("index")
+SECRET_META.__newindex = secret_forbid("perform indexed assignment on")
 
 function SimSecret.mark(value, display)
     return setmetatable({ __value = value, __display = rawtostring(display or value) }, SECRET_META)
@@ -371,7 +380,7 @@ end
 -- back secret and arithmetic killed the addon)
 tonumber = function(v)
     if SimSecret.is(v) then
-        local inner = v.__value
+        local inner = rawget(v, "__value")
         if rawtype(inner) ~= "string" then return v end
         v = inner
     end
@@ -380,14 +389,14 @@ end
 
 -- type spoofs like the live client: type(secretString) == "string" there.
 type = function(v)
-    if SimSecret.is(v) then return rawtype(v.__value) end
+    if SimSecret.is(v) then return rawtype(rawget(v, "__value")) end
     return rawtype(v)
 end
 
 -- display sink accounting: count SetText calls that carried a marked value, and
 -- store the display text like the live client renders it
 function SimSecret.display(v)
-    if SimSecret.is(v) then return v.__display end
+    if SimSecret.is(v) then return rawget(v, "__display") end
     return nil
 end
 SIM_SECRET_RENDERS = 0
@@ -404,7 +413,7 @@ local function track_fontstring(fs)
         if SimSecret.is(text) then
             SIM_SECRET_RENDERS = SIM_SECRET_RENDERS + 1
             tainted = true
-            return raw(s, text.__display)
+            return raw(s, rawget(text, "__display"))
         end
         return raw(s, text)
     end
