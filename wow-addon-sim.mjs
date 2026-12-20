@@ -10,47 +10,37 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import fengari from 'fengari';
+import { loadCaptureFile, normalizeCapture, toLuaLiteral } from './capture.mjs';
+import { fuzzSecretFlips } from './fuzz.mjs';
 const { lua, lauxlib } = fengari;
 
-// ---------------------------------------------------------------------------
-// CLI
-
-const args = process.argv.slice(2);
-const addonDir = args[0];
-if (!addonDir) {
-    console.error('usage: node wow-addon-sim.mjs <addon-dir> [--surface <surface.json>] [--events PLAYER_LOGIN,...]');
-    process.exit(2);
-}
-
-let surfacePath = null;
-let extraEvents = [];
-let scenarios = [];
-let strictMode = false;
-for (let i = 1; i < args.length; i++) {
-    if (args[i] === '--surface') surfacePath = args[++i];
-    if (args[i] === '--events') extraEvents = args[++i].split(',');
-    if (args[i] === '--scenario') scenarios.push(args[++i]);
-    if (args[i] === '--strict') strictMode = true;
-}
-
-// ---------------------------------------------------------------------------
-// surface: the real API names from captures, used for stubs AND for the
-// "you called something that doesn't exist" report
-
-let surface = { globals: [], namespaces: {} };
 const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1'));
 const defaultSurface = path.join(here, 'data', 'forever-surface.json');
-const actualSurface = surfacePath || (fs.existsSync(defaultSurface) ? defaultSurface : null);
-if (actualSurface) {
-    const raw = JSON.parse(fs.readFileSync(actualSurface, 'utf8'));
-    surface.globals = raw.functions || raw.globals || [];
-    surface.namespaces = raw.namespaces || {};
-}
+const surfaceCache = new Map();
 
-const knownGlobals = new Set(surface.globals || []);
-const knownNamespaces = new Set(Object.keys(surface.namespaces || {}));
-const unknownCalls = new Map(); // name -> count
+function loadSurface(surfacePath = null) {
+    const actualSurface = surfacePath || (fs.existsSync(defaultSurface) ? defaultSurface : null);
+    const cacheKey = actualSurface || '__none__';
+    if (surfaceCache.has(cacheKey)) return surfaceCache.get(cacheKey);
+    const surface = { globals: [], namespaces: {} };
+    if (actualSurface) {
+        const raw = JSON.parse(fs.readFileSync(actualSurface, 'utf8'));
+        surface.globals = raw.functions || raw.globals || [];
+        surface.namespaces = raw.namespaces || {};
+    }
+    const entry = {
+        actualSurface,
+        surface,
+        knownGlobals: new Set(surface.globals || []),
+        knownNamespaces: new Set(Object.keys(surface.namespaces || {})),
+        stubCode: null,
+    };
+    entry.stubCode = buildStubCode(entry);
+    surfaceCache.set(cacheKey, entry);
+    return entry;
+}
 
 // ---------------------------------------------------------------------------
 // Lua preamble: the WoW environment, stubbed
@@ -415,7 +405,7 @@ end
 // ---------------------------------------------------------------------------
 // build the full stub environment with the captured surface
 
-function buildStubCode() {
+function buildStubCode({ surface, knownGlobals, knownNamespaces }) {
     const lines = [];
     // namespace tables
     for (const ns of knownNamespaces) {
@@ -490,256 +480,8 @@ function getScenarioEvents(name) {
 }
 
 // ---------------------------------------------------------------------------
-// run
+// simulation runner (reusable for CLI, --capture replay, and --fuzz trials)
 
-const toc = readToc(addonDir);
-console.log(`\nwow-addon-sim: ${toc.meta.Title || path.basename(addonDir)} v${toc.meta.Version || '?'}`);
-console.log(`  TOC: ${toc.tocFile} (${toc.meta.Interface || 'no interface'})`);
-console.log(`  Files: ${toc.files.join(', ')}`);
-console.log(`  Surface: ${actualSurface ? path.basename(actualSurface) : 'none (minimal stubs only)'} (${knownGlobals.size} globals, ${knownNamespaces.size} namespaces)`);
-
-const stubCode = buildStubCode();
-let fullProgram = PREAMBLE + '\n' + stubCode + '\n';
-fullProgram += 'SIM_ADDON_NAMESPACE = {}\n';
-
-// if --strict: append strict stubs that override permissive ones
-if (strictMode) {
-    const strictPath = path.join(here, 'strict-stubs.lua');
-    if (fs.existsSync(strictPath)) {
-        const strictCode = fs.readFileSync(strictPath, 'utf8');
-        fullProgram += '\n' + strictCode + '\n' + `
--- swap in strict versions
-CreateFrame = StrictCreateFrame
-GameTooltip = StrictGameTooltip
-`;
-        console.log('  Mode: STRICT (validates script names, argument types, API contracts)');
-    }
-}
-
-const L = lua.lua_newstate();
-fengari.lualib.luaL_openlibs(L);
-
-// load the preamble + stubs
-let status = lauxlib.luaL_dostring(L, fengari.to_luastring(fullProgram));
-if (status !== lua.LUA_OK) {
-    const err = lua.lua_tostring(L, -1);
-    console.error('STUB LAYER ERROR:', safeJsString(L, -1) || 'unknown');
-    process.exit(1);
-}
-
-// load each addon file
-let hadErrors = false;
-for (const file of toc.files) {
-    const filePath = path.join(addonDir, file);
-    if (!fs.existsSync(filePath)) {
-        console.error(`  MISSING: ${file}`);
-        hadErrors = true;
-        continue;
-    }
-    const code = fs.readFileSync(filePath, 'utf8');
-    // wrap in a vararg function so `...` works at file scope (WoW addons get (name, nsTable))
-    // pcall catches errors without crashing the sim
-    const wrapped = `sim_pcall(function(...) ${code} end, ${JSON.stringify(toc.meta.Title || path.basename(addonDir))}, SIM_ADDON_NAMESPACE)`;
-    status = lauxlib.luaL_dostring(L, fengari.to_luastring(wrapped));
-    if (status !== lua.LUA_OK) {
-        const err = lua.lua_tostring(L, -1);
-        console.error(`  LOAD ERROR in ${file}: ${safeJsString(L, -1) || 'unknown'}`);
-        hadErrors = true;
-    }
-}
-
-// fire lifecycle events (plus scenarios)
-let events;
-if (scenarios.length > 0) {
-    events = scenarios.flatMap(s => getScenarioEvents(s));
-    console.log(`  Scenarios: ${scenarios.join(', ')} (${events.length} events)`);
-} else {
-    events = ['ADDON_LOADED', 'PLAYER_LOGIN', 'PLAYER_ENTERING_WORLD', ...extraEvents];
-}
-for (const ev of events) {
-    // the AH scan replaces the pseudo-event with a full open->scan->learn pass
-    if (scenarios.includes('ah') && ev === 'AH_SCAN') {
-        lua.lua_getglobal(L, fengari.to_luastring('sim_run_ah_scan'));
-        const as = lua.lua_pcall(L, 0, 0, 0);
-        if (as !== lua.LUA_OK) {
-            console.error(`  DISPATCH ERROR (ah scan): ${safeJsString(L, -1) || 'unknown'}`);
-            hadErrors = true;
-        }
-        continue;
-    }
-    if (scenarios.includes('ah') && ev === 'BROWSE_SWEEP') {
-        lua.lua_getglobal(L, fengari.to_luastring('sim_run_browse_sweep'));
-        const bs = lua.lua_pcall(L, 0, 0, 0);
-        if (bs !== lua.LUA_OK) {
-            console.error(`  DISPATCH ERROR (browse sweep): ${safeJsString(L, -1) || 'unknown'}`);
-            hadErrors = true;
-        }
-        continue;
-    }
-    // the secrets sweep replaces the bare event with a full marked-payload pass
-    if (scenarios.includes('secrets') && ev === 'COMBAT_TEXT_UPDATE') {
-        lua.lua_getglobal(L, fengari.to_luastring('sim_run_secret_sweep'));
-        const ss = lua.lua_pcall(L, 0, 0, 0);
-        if (ss !== lua.LUA_OK) {
-            console.error(`  DISPATCH ERROR (secrets sweep): ${safeJsString(L, -1) || 'unknown'}`);
-            hadErrors = true;
-        }
-        continue;
-    }
-    lua.lua_getglobal(L, fengari.to_luastring(
-        ev === 'ADDON_LOADED' ? 'sim_addon_loaded'
-        : ev === 'PLAYER_LOGIN' ? 'sim_player_login'
-        : 'sim_player_entering_world'
-    ));
-    if (ev === 'ADDON_LOADED') lua.lua_pushstring(L, fengari.to_luastring(toc.meta.Title || path.basename(addonDir)));
-    const callStatus = lua.lua_pcall(L, ev === 'ADDON_LOADED' ? 1 : 0, 0, 0);
-    if (callStatus !== lua.LUA_OK) {
-        console.error(`  EVENT ERROR (${ev}): ${safeJsString(L, -1) || 'unknown'}`);
-        hadErrors = true;
-    } else {
-        // also fire through the generic event dispatcher for events we don't
-        // have dedicated helpers for (they go through sim_fire_event)
-        if (!['ADDON_LOADED', 'PLAYER_LOGIN', 'PLAYER_ENTERING_WORLD'].includes(ev)) {
-            lua.lua_getglobal(L, fengari.to_luastring('sim_fire_event'));
-            lua.lua_pushstring(L, fengari.to_luastring(ev));
-            const s2 = lua.lua_pcall(L, 1, 0, 0);
-            if (s2 !== lua.LUA_OK) {
-                console.error(`  DISPATCH ERROR (${ev}): ${safeJsString(L, -1) || 'unknown'}`);
-                hadErrors = true;
-            }
-        }
-    }
-}
-
-// tick OnUpdate handlers after the events: fade/rise loops must survive too
-lua.lua_getglobal(L, fengari.to_luastring('sim_tick_onupdate'));
-lua.lua_pushnumber(L, 120); // two seconds of frames
-const tickStatus = lua.lua_pcall(L, 1, 0, 0);
-if (tickStatus !== lua.LUA_OK) {
-    console.error(`  TICK ERROR (onupdate): ${safeJsString(L, -1) || 'unknown'}`);
-    hadErrors = true;
-}
-
-// after the addon loads and events fire, load the injector and perf modules
-const injectorPath = path.join(here, 'event-injector.lua');
-const perfPath = path.join(here, 'perf-instrument.lua');
-
-if (fs.existsSync(injectorPath)) {
-    const injectorCode = fs.readFileSync(injectorPath, 'utf8');
-    const iStatus = lauxlib.luaL_dostring(L, fengari.to_luastring(injectorCode));
-    if (iStatus !== lua.LUA_OK) {
-        console.error('  INJECTOR: failed to load (non-fatal)');
-    }
-}
-
-if (fs.existsSync(perfPath)) {
-    const perfCode = fs.readFileSync(perfPath, 'utf8');
-    const pStatus = lauxlib.luaL_dostring(L, fengari.to_luastring(perfCode));
-    if (pStatus !== lua.LUA_OK) {
-        console.error('  PERF: failed to load (non-fatal)');
-    }
-}
-
-// data-rich scenarios that exercise actual addon logic
-const DATA_SCENARIOS = {
-    combat_burst: () => {
-        // simulate a 23-event combat sequence with real data
-        lua.lua_getglobal(L, fengari.to_luastring('sim_inject_units'));
-        lua.lua_pcall(L, 0, 0, 0);
-        lua.lua_getglobal(L, fengari.to_luastring('sim_combat_sequence'));
-        lua.lua_pcall(L, 0, 0, 0);
-    },
-    arena_restricted: () => {
-        // enter an arena with restrictions active — WhyHidden's main case
-        lua.lua_getglobal(L, fengari.to_luastring('sim_enable_restrictions'));
-        lua.lua_pcall(L, 0, 0, 0);
-        lua.lua_getglobal(L, fengari.to_luastring('sim_enter_arena'));
-        lua.lua_pcall(L, 0, 0, 0);
-        lua.lua_getglobal(L, fengari.to_luastring('sim_inject_units'));
-        lua.lua_pcall(L, 0, 0, 0);
-        // fire a player login to re-check restrictions in the new context
-        lua.lua_getglobal(L, fengari.to_luastring('sim_player_login'));
-        lua.lua_pcall(L, 0, 0, 0);
-    },
-    raid_healing: () => {
-        // simulate healing in a raid with restrictions
-        lua.lua_getglobal(L, fengari.to_luastring('sim_enable_restrictions'));
-        lua.lua_pcall(L, 0, 0, 0);
-        lua.lua_getglobal(L, fengari.to_luastring('sim_enter_raid'));
-        lua.lua_pcall(L, 0, 0, 0);
-        lua.lua_getglobal(L, fengari.to_luastring('sim_inject_units'));
-        lua.lua_pcall(L, 0, 0, 0);
-        // fire a healing-focused event sequence
-        for (const mtype of ['ENTERING_COMBAT', 'HEAL', 'HEAL_CRIT', 'PERIODICHEAL', 'ABSORB', 'HEAL', 'HEAL_CRIT']) {
-            lua.lua_getglobal(L, fengari.to_luastring('sim_combat_event'));
-            lua.lua_pushstring(L, fengari.to_luastring(mtype));
-            lua.lua_pcall(L, 1, 0, 0);
-        }
-    },
-};
-
-// after the standard events, run any data scenarios
-for (const s of scenarios) {
-    if (DATA_SCENARIOS[s]) {
-        console.log(`  Running data scenario: ${s}`);
-        DATA_SCENARIOS[s]();
-    }
-}
-
-// after all events, run layout validation
-if (fs.existsSync(path.join(here, 'layout-validator.lua'))) {
-    const validatorCode = fs.readFileSync(path.join(here, 'layout-validator.lua'), 'utf8');
-    status = lauxlib.luaL_dostring(L, fengari.to_luastring(validatorCode));
-    if (status === lua.LUA_OK) {
-        lua.lua_getglobal(L, fengari.to_luastring('sim_validate_layout'));
-        const vStatus = lua.lua_pcall(L, 0, 2, 0);
-        if (vStatus === lua.LUA_OK) {
-            const errCount = lua.lua_tonumber(L, -2);
-            if (errCount > 0) {
-                lua.lua_getglobal(L, fengari.to_luastring('sim_layout_errors_json'));
-                lua.lua_pcall(L, 0, 1, 0);
-                const errsJson = lua.lua_tostring(L, -1);
-                const errs = JSON.parse(errsJson ? (() => { try { return fengari.to_jsstring(errsJson); } catch { return '[]'; } })() : '[]');
-                errs.forEach(e => console.error(`  LAYOUT: ${e}`));
-                hadErrors = true;
-            } else {
-                console.log('  Layout: valid (all structural checks passed)');
-            }
-        } else {
-            console.error(`  LAYOUT: validator itself errored: ${safeJsString(L, -1)}`);
-        }
-        lua.lua_pop(L, 2);
-    } else {
-        const verr = lua.lua_tostring(L, -1);
-        console.error(`  LAYOUT: validator failed to load: ${verr ? (() => { try { return fengari.to_jsstring(verr); } catch { return 'non-utf8'; } })() : 'unknown'}`);
-    }
-}
-
-// performance report and budget check
-{
-    lua.lua_getglobal(L, fengari.to_luastring('sim_perf_report'));
-    const prStatus = lua.lua_pcall(L, 0, 1, 0);
-    if (prStatus === lua.LUA_OK) {
-        const report = safeJsString(L, -1);
-        console.log(`  Perf: ${report.replace(/\n/g, ' | ')}`);
-        lua.lua_pop(L, 1);
-    }
-    lua.lua_getglobal(L, fengari.to_luastring('sim_check_performance'));
-    const pcStatus = lua.lua_pcall(L, 0, 2, 0);
-    if (pcStatus === lua.LUA_OK) {
-        const issueCount = lua.lua_tonumber(L, -2);
-        if (issueCount > 0) {
-            // get the issues
-            lua.lua_getglobal(L, fengari.to_luastring('sim_perf_report'));
-            // just report the count; the issues are in the table
-            console.error(`  PERF: ${issueCount} budget concern(s) — run with --verbose for details`);
-            hadErrors = true;
-        }
-    }
-    lua.lua_pop(L, 2);
-}
-
-// collect errors
 function safeJsString(L, index) {
     try {
         const t = lua.lua_tostring(L, index);
@@ -749,46 +491,447 @@ function safeJsString(L, index) {
     }
 }
 
-function getTableLength(L, index) {
-    let count = 0;
+function readLuaStringList(L, globalName) {
+    const out = [];
+    lua.lua_getglobal(L, fengari.to_luastring(globalName));
     lua.lua_pushnil(L);
-    while (lua.lua_next(L, index - 1) !== 0) {
-        count++;
+    while (lua.lua_next(L, -2) !== 0) {
+        out.push(safeJsString(L, -1));
         lua.lua_pop(L, 1);
     }
-    return count;
-}
-
-lua.lua_getglobal(L, fengari.to_luastring('SIM_ERRORS'));
-const errCount = getTableLength(L, -1);
-const errTexts = [];
-lua.lua_pushnil(L);
-while (lua.lua_next(L, -2) !== 0) {
-    errTexts.push(safeJsString(L, -1));
     lua.lua_pop(L, 1);
+    return out;
 }
-lua.lua_pop(L, 1);
-errTexts.forEach(e => console.error(`  ERROR: ${e}`));
-if (errTexts.length > 0) hadErrors = true;
 
-// collect the stub call log (first 30)
-lua.lua_getglobal(L, fengari.to_luastring('SIM_LOG'));
-const logTexts = [];
-lua.lua_pushnil(L);
-while (lua.lua_next(L, -2) !== 0) {
-    logTexts.push(safeJsString(L, -1));
-    lua.lua_pop(L, 1);
+export function runSimulation({
+    addonDir,
+    surfacePath = null,
+    extraEvents = [],
+    scenarios = [],
+    strictMode = false,
+    capture = null,
+    quiet = false,
+} = {}) {
+    const log = quiet ? () => {} : (...m) => console.log(...m);
+    const errLog = quiet ? () => {} : (...m) => console.error(...m);
+
+    const surfaceInfo = loadSurface(surfacePath);
+    const toc = readToc(addonDir);
+    const normalizedCapture = capture ? normalizeCapture(capture) : null;
+
+    log(`\nwow-addon-sim: ${toc.meta.Title || path.basename(addonDir)} v${toc.meta.Version || '?'}`);
+    log(`  TOC: ${toc.tocFile} (${toc.meta.Interface || 'no interface'})`);
+    log(`  Files: ${toc.files.join(', ')}`);
+    log(`  Surface: ${surfaceInfo.actualSurface ? path.basename(surfaceInfo.actualSurface) : 'none (minimal stubs only)'} (${surfaceInfo.knownGlobals.size} globals, ${surfaceInfo.knownNamespaces.size} namespaces)`);
+
+    let fullProgram = PREAMBLE + '\n' + surfaceInfo.stubCode + '\n';
+    fullProgram += 'SIM_ADDON_NAMESPACE = {}\n';
+
+    // Load strict-stubs when --strict OR when replaying a capture (so SimSecret/issecretvalue
+    // semantics are always active), swapping CreateFrame/GameTooltip only under --strict.
+    if (strictMode || normalizedCapture) {
+        const strictPath = path.join(here, 'strict-stubs.lua');
+        if (fs.existsSync(strictPath)) {
+            const strictCode = fs.readFileSync(strictPath, 'utf8');
+            fullProgram += '\n' + strictCode + '\n';
+            if (strictMode) {
+                fullProgram += `
+-- swap in strict versions
+CreateFrame = StrictCreateFrame
+GameTooltip = StrictGameTooltip
+`;
+                log('  Mode: STRICT (validates script names, argument types, API contracts)');
+            }
+        }
+    }
+
+    const L = lua.lua_newstate();
+    fengari.lualib.luaL_openlibs(L);
+
+    let hadErrors = false;
+    const collectedErrors = [];
+    const layoutErrors = [];
+    let perfReport = '';
+    let captureEventsFired = 0;
+
+    try {
+        let status = lauxlib.luaL_dostring(L, fengari.to_luastring(fullProgram));
+        if (status !== lua.LUA_OK) {
+            const msg = `STUB LAYER ERROR: ${safeJsString(L, -1) || 'unknown'}`;
+            errLog(msg);
+            return { hadErrors: true, errors: [msg], logs: [], layoutErrors, perfReport, captureEventsFired, toc };
+        }
+
+        // load each addon file
+        for (const file of toc.files) {
+            const filePath = path.join(addonDir, file);
+            if (!fs.existsSync(filePath)) {
+                const msg = `MISSING: ${file}`;
+                errLog(`  ${msg}`);
+                collectedErrors.push(msg);
+                hadErrors = true;
+                continue;
+            }
+            const code = fs.readFileSync(filePath, 'utf8');
+            const wrapped = `sim_pcall(function(...) ${code} end, ${JSON.stringify(toc.meta.Title || path.basename(addonDir))}, SIM_ADDON_NAMESPACE)`;
+            status = lauxlib.luaL_dostring(L, fengari.to_luastring(wrapped));
+            if (status !== lua.LUA_OK) {
+                const msg = `LOAD ERROR in ${file}: ${safeJsString(L, -1) || 'unknown'}`;
+                errLog(`  ${msg}`);
+                collectedErrors.push(msg);
+                hadErrors = true;
+            }
+        }
+
+        // fire lifecycle events (plus scenarios)
+        let events;
+        if (scenarios.length > 0) {
+            events = scenarios.flatMap(s => getScenarioEvents(s));
+            log(`  Scenarios: ${scenarios.join(', ')} (${events.length} events)`);
+        } else {
+            events = ['ADDON_LOADED', 'PLAYER_LOGIN', 'PLAYER_ENTERING_WORLD', ...extraEvents];
+        }
+        for (const ev of events) {
+            if (scenarios.includes('ah') && ev === 'AH_SCAN') {
+                lua.lua_getglobal(L, fengari.to_luastring('sim_run_ah_scan'));
+                if (lua.lua_pcall(L, 0, 0, 0) !== lua.LUA_OK) {
+                    const msg = `DISPATCH ERROR (ah scan): ${safeJsString(L, -1) || 'unknown'}`;
+                    errLog(`  ${msg}`);
+                    collectedErrors.push(msg);
+                    hadErrors = true;
+                }
+                continue;
+            }
+            if (scenarios.includes('ah') && ev === 'BROWSE_SWEEP') {
+                lua.lua_getglobal(L, fengari.to_luastring('sim_run_browse_sweep'));
+                if (lua.lua_pcall(L, 0, 0, 0) !== lua.LUA_OK) {
+                    const msg = `DISPATCH ERROR (browse sweep): ${safeJsString(L, -1) || 'unknown'}`;
+                    errLog(`  ${msg}`);
+                    collectedErrors.push(msg);
+                    hadErrors = true;
+                }
+                continue;
+            }
+            if (scenarios.includes('secrets') && ev === 'COMBAT_TEXT_UPDATE') {
+                lua.lua_getglobal(L, fengari.to_luastring('sim_run_secret_sweep'));
+                if (lua.lua_pcall(L, 0, 0, 0) !== lua.LUA_OK) {
+                    const msg = `DISPATCH ERROR (secrets sweep): ${safeJsString(L, -1) || 'unknown'}`;
+                    errLog(`  ${msg}`);
+                    collectedErrors.push(msg);
+                    hadErrors = true;
+                }
+                continue;
+            }
+            lua.lua_getglobal(L, fengari.to_luastring(
+                ev === 'ADDON_LOADED' ? 'sim_addon_loaded'
+                : ev === 'PLAYER_LOGIN' ? 'sim_player_login'
+                : 'sim_player_entering_world'
+            ));
+            if (ev === 'ADDON_LOADED') lua.lua_pushstring(L, fengari.to_luastring(toc.meta.Title || path.basename(addonDir)));
+            const callStatus = lua.lua_pcall(L, ev === 'ADDON_LOADED' ? 1 : 0, 0, 0);
+            if (callStatus !== lua.LUA_OK) {
+                const msg = `EVENT ERROR (${ev}): ${safeJsString(L, -1) || 'unknown'}`;
+                errLog(`  ${msg}`);
+                collectedErrors.push(msg);
+                hadErrors = true;
+            } else if (!['ADDON_LOADED', 'PLAYER_LOGIN', 'PLAYER_ENTERING_WORLD'].includes(ev)) {
+                lua.lua_getglobal(L, fengari.to_luastring('sim_fire_event'));
+                lua.lua_pushstring(L, fengari.to_luastring(ev));
+                if (lua.lua_pcall(L, 1, 0, 0) !== lua.LUA_OK) {
+                    const msg = `DISPATCH ERROR (${ev}): ${safeJsString(L, -1) || 'unknown'}`;
+                    errLog(`  ${msg}`);
+                    collectedErrors.push(msg);
+                    hadErrors = true;
+                }
+            }
+        }
+
+        // tick OnUpdate handlers after lifecycle events
+        lua.lua_getglobal(L, fengari.to_luastring('sim_tick_onupdate'));
+        lua.lua_pushnumber(L, 120);
+        if (lua.lua_pcall(L, 1, 0, 0) !== lua.LUA_OK) {
+            const msg = `TICK ERROR (onupdate): ${safeJsString(L, -1) || 'unknown'}`;
+            errLog(`  ${msg}`);
+            collectedErrors.push(msg);
+            hadErrors = true;
+        }
+
+        // load event-injector and perf modules
+        const injectorPath = path.join(here, 'event-injector.lua');
+        const perfPath = path.join(here, 'perf-instrument.lua');
+
+        if (fs.existsSync(injectorPath)) {
+            const injectorCode = fs.readFileSync(injectorPath, 'utf8');
+            if (lauxlib.luaL_dostring(L, fengari.to_luastring(injectorCode)) !== lua.LUA_OK) {
+                errLog('  INJECTOR: failed to load (non-fatal)');
+            }
+        }
+
+        if (fs.existsSync(perfPath)) {
+            const perfCode = fs.readFileSync(perfPath, 'utf8');
+            if (lauxlib.luaL_dostring(L, fengari.to_luastring(perfCode)) !== lua.LUA_OK) {
+                errLog('  PERF: failed to load (non-fatal)');
+            }
+        }
+
+        // replay live-capture events and empirical probe overrides when provided
+        if (normalizedCapture) {
+            const captureScript = `SIM_CAPTURE_DATA = ${toLuaLiteral(normalizedCapture)}\nreturn sim_replay_capture(SIM_CAPTURE_DATA)`;
+            const cStatus = lauxlib.luaL_dostring(L, fengari.to_luastring(captureScript));
+            if (cStatus !== lua.LUA_OK) {
+                const msg = `CAPTURE REPLAY ERROR: ${safeJsString(L, -1) || 'unknown'}`;
+                errLog(`  ${msg}`);
+                collectedErrors.push(msg);
+                hadErrors = true;
+            } else {
+                captureEventsFired = lua.lua_tonumber(L, -1) || 0;
+                lua.lua_pop(L, 1);
+                log(`  Capture: replayed ${normalizedCapture.events.length} event(s) (${captureEventsFired} handler call(s))`);
+                // Tick OnUpdate/C_Timer callbacks triggered during capture replay.
+                lua.lua_getglobal(L, fengari.to_luastring('sim_tick_onupdate'));
+                lua.lua_pushnumber(L, 60);
+                lua.lua_pcall(L, 1, 0, 0);
+            }
+        }
+
+        // data-rich scenarios that exercise actual addon logic
+        const DATA_SCENARIOS = {
+            combat_burst: () => {
+                lua.lua_getglobal(L, fengari.to_luastring('sim_inject_units'));
+                lua.lua_pcall(L, 0, 0, 0);
+                lua.lua_getglobal(L, fengari.to_luastring('sim_combat_sequence'));
+                lua.lua_pcall(L, 0, 0, 0);
+            },
+            arena_restricted: () => {
+                lua.lua_getglobal(L, fengari.to_luastring('sim_enable_restrictions'));
+                lua.lua_pcall(L, 0, 0, 0);
+                lua.lua_getglobal(L, fengari.to_luastring('sim_enter_arena'));
+                lua.lua_pcall(L, 0, 0, 0);
+                lua.lua_getglobal(L, fengari.to_luastring('sim_inject_units'));
+                lua.lua_pcall(L, 0, 0, 0);
+                lua.lua_getglobal(L, fengari.to_luastring('sim_player_login'));
+                lua.lua_pcall(L, 0, 0, 0);
+            },
+            raid_healing: () => {
+                lua.lua_getglobal(L, fengari.to_luastring('sim_enable_restrictions'));
+                lua.lua_pcall(L, 0, 0, 0);
+                lua.lua_getglobal(L, fengari.to_luastring('sim_enter_raid'));
+                lua.lua_pcall(L, 0, 0, 0);
+                lua.lua_getglobal(L, fengari.to_luastring('sim_inject_units'));
+                lua.lua_pcall(L, 0, 0, 0);
+                for (const mtype of ['ENTERING_COMBAT', 'HEAL', 'HEAL_CRIT', 'PERIODICHEAL', 'ABSORB', 'HEAL', 'HEAL_CRIT']) {
+                    lua.lua_getglobal(L, fengari.to_luastring('sim_combat_event'));
+                    lua.lua_pushstring(L, fengari.to_luastring(mtype));
+                    lua.lua_pcall(L, 1, 0, 0);
+                }
+            },
+        };
+
+        for (const s of scenarios) {
+            if (DATA_SCENARIOS[s]) {
+                log(`  Running data scenario: ${s}`);
+                DATA_SCENARIOS[s]();
+            }
+        }
+
+        // layout validation
+        if (fs.existsSync(path.join(here, 'layout-validator.lua'))) {
+            const validatorCode = fs.readFileSync(path.join(here, 'layout-validator.lua'), 'utf8');
+            if (lauxlib.luaL_dostring(L, fengari.to_luastring(validatorCode)) === lua.LUA_OK) {
+                lua.lua_getglobal(L, fengari.to_luastring('sim_validate_layout'));
+                if (lua.lua_pcall(L, 0, 2, 0) === lua.LUA_OK) {
+                    const errCount = lua.lua_tonumber(L, -2);
+                    if (errCount > 0) {
+                        lua.lua_getglobal(L, fengari.to_luastring('sim_layout_errors_json'));
+                        lua.lua_pcall(L, 0, 1, 0);
+                        const errsJson = lua.lua_tostring(L, -1);
+                        const errs = JSON.parse(errsJson ? (() => { try { return fengari.to_jsstring(errsJson); } catch { return '[]'; } })() : '[]');
+                        errs.forEach(e => {
+                            errLog(`  LAYOUT: ${e}`);
+                            layoutErrors.push(e);
+                        });
+                        hadErrors = true;
+                        lua.lua_pop(L, 1);
+                    } else {
+                        log('  Layout: valid (all structural checks passed)');
+                    }
+                } else {
+                    errLog(`  LAYOUT: validator itself errored: ${safeJsString(L, -1)}`);
+                }
+                lua.lua_pop(L, 2);
+            } else {
+                const verr = lua.lua_tostring(L, -1);
+                errLog(`  LAYOUT: validator failed to load: ${verr ? (() => { try { return fengari.to_jsstring(verr); } catch { return 'non-utf8'; } })() : 'unknown'}`);
+            }
+        }
+
+        // performance report and budget check
+        {
+            lua.lua_getglobal(L, fengari.to_luastring('sim_perf_report'));
+            if (lua.lua_pcall(L, 0, 1, 0) === lua.LUA_OK) {
+                perfReport = safeJsString(L, -1);
+                log(`  Perf: ${perfReport.replace(/\n/g, ' | ')}`);
+                lua.lua_pop(L, 1);
+            }
+            lua.lua_getglobal(L, fengari.to_luastring('sim_check_performance'));
+            if (lua.lua_pcall(L, 0, 2, 0) === lua.LUA_OK) {
+                const issueCount = lua.lua_tonumber(L, -2);
+                if (issueCount > 0) {
+                    errLog(`  PERF: ${issueCount} budget concern(s) — run with --verbose for details`);
+                    hadErrors = true;
+                }
+                lua.lua_pop(L, 2);
+            }
+        }
+
+        const simErrors = readLuaStringList(L, 'SIM_ERRORS');
+        simErrors.forEach(e => errLog(`  ERROR: ${e}`));
+        collectedErrors.push(...simErrors);
+        if (simErrors.length > 0) hadErrors = true;
+
+        const logTexts = readLuaStringList(L, 'SIM_LOG');
+        const logLines = logTexts.slice(-200);
+        log(`\n  Log (${logTexts.length} entries, last ${logLines.length}):`);
+        logLines.forEach(l => log(`    ${l}`));
+
+        return {
+            hadErrors,
+            errors: collectedErrors,
+            logs: logTexts,
+            layoutErrors,
+            perfReport,
+            captureEventsFired,
+            toc,
+        };
+    } finally {
+        lua.lua_close(L);
+    }
 }
-lua.lua_pop(L, 1);
-const logLines = logTexts.slice(-200); // wide window: scenario steps generate 100+ entries
 
-console.log(`\n  Log (${logTexts.length} entries, last ${logLines.length}):`);
-logLines.forEach(l => console.log(`    ${l}`));
+export function parseCliArgs(argv) {
+    const opts = {
+        addonDir: null,
+        surfacePath: null,
+        extraEvents: [],
+        scenarios: [],
+        strictMode: false,
+        capturePath: null,
+        fuzz: false,
+        seed: 1,
+        cases: 32,
+        outPath: null,
+    };
+    const nextVal = (arg, idx) => {
+        const eq = arg.indexOf('=');
+        if (eq !== -1) return { val: arg.slice(eq + 1), step: 0 };
+        if (idx + 1 >= argv.length) throw new Error(`option "${arg}" requires a value`);
+        return { val: argv[idx + 1], step: 1 };
+    };
+    for (let i = 0; i < argv.length; i++) {
+        const a = argv[i];
+        if (a === '--strict') opts.strictMode = true;
+        else if (a === '--fuzz') opts.fuzz = true;
+        else if (a === '--surface' || a.startsWith('--surface=')) {
+            const { val, step } = nextVal(a, i); opts.surfacePath = val; i += step;
+        } else if (a === '--events' || a.startsWith('--events=')) {
+            const { val, step } = nextVal(a, i); opts.extraEvents = val.split(',').filter(Boolean); i += step;
+        } else if (a === '--scenario' || a.startsWith('--scenario=')) {
+            const { val, step } = nextVal(a, i); opts.scenarios.push(val); i += step;
+        } else if (a === '--capture' || a.startsWith('--capture=')) {
+            const { val, step } = nextVal(a, i); opts.capturePath = val; i += step;
+        } else if (a === '--seed' || a.startsWith('--seed=')) {
+            const { val, step } = nextVal(a, i);
+            opts.seed = Number(val);
+            if (!Number.isFinite(opts.seed)) throw new Error(`invalid --seed "${val}"`);
+            i += step;
+        } else if (a === '--cases' || a.startsWith('--cases=')) {
+            const { val, step } = nextVal(a, i);
+            opts.cases = Number(val);
+            if (!Number.isInteger(opts.cases) || opts.cases < 1) throw new Error(`invalid --cases "${val}"`);
+            i += step;
+        } else if (a === '--out' || a.startsWith('--out=')) {
+            const { val, step } = nextVal(a, i); opts.outPath = val; i += step;
+        } else if (!a.startsWith('-') && !opts.addonDir) {
+            opts.addonDir = a;
+        } else {
+            throw new Error(`unknown option "${a}"`);
+        }
+    }
+    return opts;
+}
 
-if (hadErrors) {
-    console.log(`\n  RESULT: ${errTexts.length > 0 ? errTexts.length : 'some'} error(s) found`);
-    process.exit(1);
-} else {
+function runCli() {
+    let opts;
+    try {
+        opts = parseCliArgs(process.argv.slice(2));
+    } catch (err) {
+        console.error(`wow-addon-sim: ${err.message}`);
+        process.exit(2);
+    }
+    if (!opts.addonDir) {
+        console.error(
+            'usage: node wow-addon-sim.mjs <addon-dir> [--surface <surface.json>] [--events EV1,...] ' +
+            '[--scenario name] [--strict] [--capture <capture.json>] [--fuzz [--seed N] [--cases K] [--out <repro.json>]]'
+        );
+        process.exit(2);
+    }
+
+    const capture = opts.capturePath ? loadCaptureFile(opts.capturePath) : null;
+
+    if (opts.fuzz) {
+        const result = fuzzSecretFlips({
+            capture,
+            seed: Number.isFinite(opts.seed) ? opts.seed : 1,
+            cases: Number.isFinite(opts.cases) ? opts.cases : 32,
+            execute: (trialCapture) =>
+                runSimulation({
+                    addonDir: opts.addonDir,
+                    surfacePath: opts.surfacePath,
+                    strictMode: true,
+                    capture: trialCapture,
+                    quiet: true,
+                }),
+        });
+
+        console.log(`\nwow-addon-sim fuzz: ${opts.addonDir} (seed=${result.seed}, trials=${result.trialsRun}, candidates=${result.candidateFields})`);
+        if (!result.found) {
+            console.log('  RESULT: CLEAN - no secret-flip violations found');
+            process.exit(0);
+        }
+
+        console.log(`  Witness: ${result.witnessEvents} event(s), ${result.witnessFlips} flipped field(s)`);
+        console.log(`  Minimized (ddmin, ${result.shrinkEvaluations} evals): ${result.minimalEvents} event(s), ${result.minimalFlips.length} flipped field(s)`);
+        for (const f of result.minimalFlips) {
+            console.log(`    - ${f.event ? `${f.event}[${f.eventIndex}].` : ''}${f.field}`);
+        }
+        for (const e of result.minimalErrors) {
+            console.error(`  ERROR: ${e.split('\n')[0]}`);
+        }
+        if (opts.outPath) {
+            fs.mkdirSync(path.dirname(path.resolve(opts.outPath)), { recursive: true });
+            fs.writeFileSync(opts.outPath, JSON.stringify(result.reproducer, null, 2) + '\n', 'utf8');
+            console.log(`  Reproducer written to: ${opts.outPath}`);
+        }
+        console.log('\n  RESULT: SECRET-FLIP VIOLATION FOUND');
+        process.exit(1);
+    }
+
+    const res = runSimulation({
+        addonDir: opts.addonDir,
+        surfacePath: opts.surfacePath,
+        extraEvents: opts.extraEvents,
+        scenarios: opts.scenarios,
+        strictMode: opts.strictMode,
+        capture,
+    });
+
+    if (res.hadErrors) {
+        console.log(`\n  RESULT: ${res.errors.length > 0 ? res.errors.length : 'some'} error(s) found`);
+        process.exit(1);
+    }
     console.log('\n  RESULT: CLEAN — no errors on load or lifecycle events');
     process.exit(0);
 }
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) runCli();

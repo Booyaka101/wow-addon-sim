@@ -20,6 +20,12 @@ node wow-addon-sim/wow-addon-sim.mjs path/to/YourAddon
 # Test with a combat scenario
 node wow-addon-sim/wow-addon-sim.mjs path/to/YourAddon --scenario combat
 
+# Replay a live capture or WhyHidden /whh probe export JSON
+node wow-addon-sim/wow-addon-sim.mjs path/to/YourAddon --strict --capture capture.json
+
+# Run the field-level secret-flip differential fuzzer + ddmin shrinker
+node wow-addon-sim/wow-addon-sim.mjs path/to/YourAddon --fuzz --seed 42 --cases 32 --out repro.json
+
 # Release (dry run first, always)
 node wow-addon-sim/wow-addon-release.mjs path/to/YourAddon --dry
 node wow-addon-sim/wow-addon-release.mjs path/to/YourAddon --patch

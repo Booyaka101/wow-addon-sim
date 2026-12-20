@@ -136,3 +136,162 @@ function sim_enter_world()
     GetInstanceInfo = function() return "Orgrimmar", "none", 0, "Normal", 0, 0, false, 0 end
     IsInInstance = function() return false, "none" end
 end
+
+-- ---------------------------------------------------------------------------
+-- Live-capture and probe-matrix replay (--capture <json>)
+-- Applies empirical C_Secrets predicates, API return overrides (plain or
+-- SimSecret-marked), and recorded event payloads in sequence.
+
+local function sim_mark_value(val, is_secret)
+    if type(val) == "table" and val.__simSecret == true then
+        if SimSecret and SimSecret.mark then return SimSecret.mark(val.value, val.display) end
+        return val.value
+    end
+    if is_secret and val ~= nil and SimSecret and SimSecret.mark then
+        return SimSecret.mark(val)
+    end
+    return val
+end
+
+local function sim_set_api_path(path, fn)
+    local parts = {}
+    for part in path:gmatch("[^%.]+") do parts[#parts + 1] = part end
+    if #parts == 0 then return nil end
+    local cur = _G
+    for i = 1, #parts - 1 do
+        local key = parts[i]
+        if type(cur[key]) ~= "table" then cur[key] = {} end
+        cur = cur[key]
+    end
+    local leaf = parts[#parts]
+    local prev = cur[leaf]
+    cur[leaf] = fn
+    return function() cur[leaf] = prev end
+end
+
+local function sim_install_api_map(apis)
+    local restores = {}
+    if type(apis) ~= "table" then return restores end
+    local up = unpack or table.unpack
+    for api_name, spec in pairs(apis) do
+        if type(spec) == "table" and type(spec.returns) == "table" then
+            local ret_specs = spec.returns
+            local restore = sim_set_api_path(api_name, function()
+                local vals = {}
+                local count = ret_specs.n or #ret_specs
+                for i = 1, count do
+                    local rs = ret_specs[i]
+                    if type(rs) == "table" then
+                        vals[i] = sim_mark_value(rs.value, rs.secret == true)
+                    else
+                        vals[i] = rs
+                    end
+                end
+                return up(vals, 1, count)
+            end)
+            if restore then restores[#restores + 1] = restore end
+        end
+    end
+    return restores
+end
+
+function sim_apply_probe(capture)
+    if type(capture) ~= "table" then return end
+    local ctx = capture.context
+    if type(ctx) == "table" then
+        if ctx.instanceType ~= nil then
+            local itype = tostring(ctx.instanceType)
+            local iname = tostring(ctx.instanceName or "Captured Zone")
+            GetInstanceInfo = function() return iname, itype, 0, "Normal", 5, 0, false, 0 end
+            IsInInstance = function() return itype ~= "none", itype end
+        end
+        if ctx.inCombat ~= nil then
+            local combat = ctx.inCombat == true
+            InCombatLockdown = function() return combat end
+            UnitAffectingCombat = function(u) return u == "player" and combat or false end
+        end
+        if ctx.hasSecretRestrictions ~= nil then
+            C_Secrets = C_Secrets or {}
+            local restricted = ctx.hasSecretRestrictions == true
+            C_Secrets.HasSecretRestrictions = function() return restricted end
+        end
+    end
+    if type(capture.predicates) == "table" then
+        C_Secrets = C_Secrets or {}
+        for pred_name, pred_val in pairs(capture.predicates) do
+            if type(pred_val) == "boolean" then
+                local v = pred_val
+                C_Secrets[pred_name] = function() return v end
+            end
+        end
+    end
+    if type(capture.apis) == "table" then
+        sim_install_api_map(capture.apis)
+    end
+end
+
+function sim_replay_capture(capture)
+    if type(capture) ~= "table" then return 0 end
+    sim_apply_probe(capture)
+
+    -- Ensure C_CombatText.GetCurrentEventInfo honors staged capture payloads even
+    -- if C_CombatText was installed after event-injector loaded.
+    C_CombatText = C_CombatText or {}
+    local base_ct = C_CombatText.GetCurrentEventInfo
+    C_CombatText.GetCurrentEventInfo = function()
+        if pending_event_data then
+            local e = pending_event_data
+            pending_event_data = nil
+            return e.data, e.a2, e.a3
+        end
+        if base_ct then return base_ct() end
+        return nil
+    end
+
+    local up = unpack or table.unpack
+    local fired = 0
+    local events = capture.events
+    if type(events) ~= "table" then return 0 end
+
+    for _, ev in ipairs(events) do
+        if type(ev) == "table" and type(ev.event) == "string" then
+            local secret_set = {}
+            if type(ev.secretFields) == "table" then
+                for _, fp in ipairs(ev.secretFields) do secret_set[fp] = true end
+            end
+
+            local restores = sim_install_api_map(ev.apis)
+
+            if type(ev.combatText) == "table" then
+                local ct = ev.combatText
+                pending_event_data = {
+                    data = sim_mark_value(ct.data, secret_set["combatText.data"] == true),
+                    a2   = sim_mark_value(ct.a2,   secret_set["combatText.a2"] == true),
+                    a3   = sim_mark_value(ct.a3,   secret_set["combatText.a3"] == true),
+                }
+            else
+                pending_event_data = nil
+            end
+
+            local call_args = {}
+            local arg_count = 0
+            if type(ev.args) == "table" then
+                arg_count = ev.args.n or #ev.args
+                for i = 1, arg_count do
+                    local key = "args." .. tostring(i)
+                    call_args[i] = sim_mark_value(ev.args[i], secret_set[key] == true)
+                end
+            end
+
+            fired = fired + sim_fire_event(ev.event, up(call_args, 1, arg_count))
+
+            if type(ev.ticks) == "number" and ev.ticks > 0 and sim_tick_onupdate then
+                sim_tick_onupdate(ev.ticks)
+            end
+
+            for i = #restores, 1, -1 do restores[i]() end
+        end
+    end
+
+    return fired
+end
