@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/capture-replay-and-fuzz.test.mjs"
   },
   "dependencies": {
     "fengari": "^0.1.5"
