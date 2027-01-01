@@ -127,7 +127,9 @@ Under `--strict`, `--capture`, or `--fuzz`, `SimSecret` wraps restricted values 
 ```diff
 - local pct = hp / maxHp              -- crashes when hp or maxHp is SimSecret (__div)
 - if hp > 0 then label:SetText(hp)    -- crashes on secret compare (__lt / __le)
-+ local safeHp = tonumber(hp)         -- explicit numeric coercion before math
++ if not issecretvalue(hp) and not issecretvalue(maxHp) then
++   local pct = hp / maxHp            -- secret numbers stay secret through tonumber
++ end
 + label:SetText(tostring(hp))         -- display sink keeps marker without crashing
 ```
 
@@ -198,6 +200,12 @@ Runs the quality gate (lint, harness, sim), bumps the version, builds the releas
 - Arithmetic: `__add`, `__sub`, `__mul`, `__div`, `__mod`, `__pow`, `__unm`
 - Comparison: `__lt`, `__le`
 - Forbidden access: `__len`, `__call`, `__index`, `__newindex`
+
+Strict mode also models `C_CurveUtil`, `CreateColor`, `Enum.LuaCurveType`, `LuaColorCurveObject`, and `LuaCurveObject` contracts:
+
+- `AllowedWhenTainted`: `C_CurveUtil.EvaluateColorFromBoolean` and `C_CurveUtil.EvaluateColorValueFromBoolean` unwrap `SimSecret` booleans without throwing.
+- `AllowedWhenUntainted`: `C_CurveUtil.EvaluateGameCurve`, `curve:SetType`, `curve:AddPoint`, `curve:Evaluate`, and `curve:EvaluateUnpacked` throw when given a `SimSecret` argument.
+- `GameTooltip` permits only `OnTooltipCleared`, `OnTooltipAddMoney`, and `OnTooltipSetDefaultAnchor`, rejecting Midnight-removed `OnTooltipSetUnit`, `OnTooltipSetItem`, `OnTooltipSetSpell`, and `OnTooltipSetEquipmentSet` scripts.
 
 `capture.mjs` (`CAPTURE_SCHEMA_VERSION = 1`) accepts both:
 
