@@ -7,13 +7,13 @@
 <p align="center">
   <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg"><img alt="Quick Start" src=".github/assets/btn-1-dark.svg" height="34"></picture></a>
   &nbsp;
-  <a href="https://github.com/Booyaka101/wow-addon-sim/releases/tag/v0.6.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Release v0.6.0" src=".github/assets/btn-2-dark.svg" height="34"></picture></a>
+  <a href="https://github.com/Booyaka101/wow-addon-sim/releases/tag/v0.7.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Release v0.7.0" src=".github/assets/btn-2-dark.svg" height="34"></picture></a>
   &nbsp;
   <a href="#scenarios"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Scenarios" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Booyaka101/wow-addon-sim/releases/tag/v0.6.0"><img alt="Release" src="https://img.shields.io/badge/release-v0.6.0-c24d2c?style=flat-square&labelColor=181816"></a>
+  <a href="https://github.com/Booyaka101/wow-addon-sim/releases/tag/v0.7.0"><img alt="Release" src="https://img.shields.io/badge/release-v0.7.0-c24d2c?style=flat-square&labelColor=181816"></a>
   <a href="https://github.com/Booyaka101/wow-addon-sim/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/wow-addon-sim/ci.yml?branch=main&style=flat-square&label=CI&labelColor=181816&color=1f6f4a"></a>
   <a href="#telemetry"><img alt="Client stubs" src="https://img.shields.io/badge/stubs-5%2C997%20globals-1f6f4a?style=flat-square&labelColor=181816"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-5c5a54?style=flat-square&labelColor=181816"></a>
@@ -230,7 +230,7 @@ CI runs `npm test` plus `--strict` simulation against both `whyhidden` and `clea
 <details>
 <summary><strong>Docs, Changelog &amp; Known Limitations</strong></summary>
 
-- [CHANGELOG.md](CHANGELOG.md): release notes through `v0.6.0` (capture replay, secret-flip differential fuzzer, `ddmin` shrinker, extended `SimSecret` traps, `runSimulation()` export).
+- [CHANGELOG.md](CHANGELOG.md): release notes through `v0.7.0` (strict `C_CurveUtil` and Midnight `GameTooltip` contracts, `wow-addon-release` Gate 2/3 repair, mojibake cleanup, capture replay, secret-flip differential fuzzer, `ddmin` shrinker).
 - [GAPS.md](GAPS.md): engineering gap analysis (performance envelope budgets, CurseForge REST API, Ace3/LibStub dependency resolution, golden-file visual baselines).
 - [VERIFICATION-2026-10-11.md](VERIFICATION-2026-10-11.md): full verification matrix across addons, scenarios, layout validation, and perf counters.
 - Timing races and real server/game-data edge cases (actual spell IDs, unit names) still require in-game testing.
