@@ -2,7 +2,7 @@
   "title": "wow-addon-sim",
   "repo_slug": "wow-addon-sim",
   "category": "WOW / ADDON SIMULATOR",
-  "meta_right": "v0.6.0 · NODE + LUA · MIT",
+  "meta_right": "v0.7.0 · NODE + LUA · MIT",
   "tagline": "Headless WoW addon simulator with real client stubs, capture replay, and secret-flip fuzzing.",
   "schematic": "game",
   "status": "ok",
@@ -10,11 +10,11 @@
     ["GLOBAL STUBS", "5,997 (build 70245)"],
     ["C_ NAMESPACES", "271 namespaces"],
     ["SCENARIOS", "9 named + 3 data"],
-    ["TEST SUITE", "6/6 pass (node:test)"]
+    ["TEST SUITE", "9/9 pass (node:test)"]
   ],
   "buttons": [
     {"label": "QUICK START", "primary": true},
-    {"label": "RELEASE v0.6.0"},
+    {"label": "RELEASE v0.7.0"},
     {"label": "SCENARIOS"}
   ],
   "pipeline": [
@@ -30,7 +30,7 @@
       {"label": "Global function stubs", "pct": 1.0, "value": "5,997 captured", "tone": "accent"},
       {"label": "C_ API namespaces", "pct": 0.72, "value": "271 namespaces", "tone": "neutral"},
       {"label": "SimSecret meta traps", "pct": 0.85, "value": "13 metamethod guards", "tone": "forest"},
-      {"label": "npm test suite (6/6)", "pct": 0.92, "value": "10.6s on node:test", "tone": "forest"}
+      {"label": "npm test suite (9/9)", "pct": 0.92, "value": "25.9s on node:test", "tone": "forest"}
     ]
   },
   "demo": {

@@ -11,6 +11,7 @@ import { ddmin } from '../ddmin.mjs';
 import { normalizeCapture, toLuaLiteral } from '../capture.mjs';
 import { fuzzSecretFlips } from '../fuzz.mjs';
 import { runSimulation } from '../wow-addon-sim.mjs';
+import { resolveLinterPath, runNodeGate } from '../wow-addon-release.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, '..');
@@ -253,5 +254,153 @@ test('CLI --fuzz --out writes a replayable minimal reproducer and exits 1; guard
     fs.rmSync(buggyDir, { recursive: true, force: true });
     fs.rmSync(cleanDir, { recursive: true, force: true });
     fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('strict C_CurveUtil enforces AllowedWhenUntainted on curves and AllowedWhenTainted on boolean evaluators', () => {
+  const dir = makeTempAddon({
+    'Curves.lua': [
+      'local function near(a, b) return math.abs(a - b) < 0.001 end',
+      'assert(Enum.LuaCurveType.Linear == 0 and Enum.LuaCurveType.Step == 1, "bad LuaCurveType enum")',
+      'local c1 = CreateColor(1, 0, 0, 1)',
+      'local c2 = CreateColor(0, 0.5, 1, 0.5)',
+      'local br, bg, bb, ba = c2:GetRGBAsBytes()',
+      'assert(br == 0 and bg == 128 and bb == 255 and ba == 128, "GetRGBAsBytes mismatch")',
+      'local r, g, b = c1:GetRGB()',
+      'assert(r == 1 and g == 0 and b == 0, "GetRGB mismatch")',
+      '-- EvaluateColorFromBoolean and EvaluateColorValueFromBoolean unwrap secret booleans',
+      'local pickedFalse = C_CurveUtil.EvaluateColorFromBoolean(SimSecret.mark(false), c1, c2)',
+      'local pr, pg, pb, pa = pickedFalse:GetRGBA()',
+      'assert(near(pr, 0) and near(pg, 0.5) and near(pb, 1) and near(pa, 0.5), "secret false picked c1")',
+      'local pickedTrue = C_CurveUtil.EvaluateColorFromBoolean(SimSecret.mark(true), c1, c2)',
+      'local tr, tg, tb, ta = pickedTrue:GetRGBA()',
+      'assert(near(tr, 1) and near(tg, 0) and near(tb, 0) and near(ta, 1), "secret true picked c2")',
+      'assert(C_CurveUtil.EvaluateColorValueFromBoolean(SimSecret.mark(false), 0.9, 0.2) == 0.2)',
+      'assert(C_CurveUtil.EvaluateColorValueFromBoolean(SimSecret.mark(true), 0.9, 0.2) == 0.9)',
+      'assert(C_CurveUtil.EvaluateColorValueFromBoolean(false, 0.9, 0.2) == 0.2)',
+      '-- Plain numeric and color curve interpolation (out-of-order insert, Linear and Step)',
+      'local cc = C_CurveUtil.CreateColorCurve()',
+      'cc:AddPoint(100, c2)',
+      'cc:AddPoint(0, c1)',
+      'assert(cc:GetPointCount() == 2)',
+      'local mr, mg, mb, ma = cc:EvaluateUnpacked(50)',
+      'assert(near(mr, 0.5) and near(mg, 0.25) and near(mb, 0.5) and near(ma, 0.75), "linear color midpoint wrong")',
+      'local ec = cc:Evaluate(50)',
+      'local er, eg, eb, ea = ec:GetRGBA()',
+      'assert(near(er, 0.5) and near(eg, 0.25) and near(eb, 0.5) and near(ea, 0.75), "Evaluate mismatch")',
+      'cc:SetType(Enum.LuaCurveType.Step)',
+      'local sr, sg, sb, sa = cc:EvaluateUnpacked(50)',
+      'assert(near(sr, 1) and near(sg, 0) and near(sb, 0) and near(sa, 1), "step color wrong")',
+      'cc:ClearPoints()',
+      'assert(cc:GetPointCount() == 0 and cc:Evaluate(10) == nil and cc:EvaluateUnpacked(10) == nil)',
+      'local nc = C_CurveUtil.CreateCurve()',
+      'nc:AddPoint(0, 10)',
+      'nc:AddPoint(100, 30)',
+      'assert(near(nc:Evaluate(25), 15), "linear numeric curve wrong")',
+      'nc:SetType(Enum.LuaCurveType.Step)',
+      'assert(near(nc:Evaluate(25), 10) and near(nc:Evaluate(100), 30), "step numeric curve wrong")',
+      'assert(type(C_CurveUtil.EvaluateGameCurve(1, 0.5)) == "number")',
+    ].join('\n'),
+  });
+
+  const secretCalls = [
+    ['EvaluateUnpacked', 'C_CurveUtil.CreateColorCurve():EvaluateUnpacked(SimSecret.mark(50))'],
+    ['Evaluate', 'C_CurveUtil.CreateColorCurve():Evaluate(SimSecret.mark(50))'],
+    ['AddPoint', 'C_CurveUtil.CreateColorCurve():AddPoint(SimSecret.mark(10), CreateColor(1, 1, 1, 1))'],
+    ['AddPoint', 'C_CurveUtil.CreateCurve():AddPoint(10, SimSecret.mark(1))'],
+    ['Evaluate', 'C_CurveUtil.CreateCurve():Evaluate(SimSecret.mark(5))'],
+    ['SetType', 'C_CurveUtil.CreateCurve():SetType(SimSecret.mark(0))'],
+    ['EvaluateGameCurve', 'C_CurveUtil.EvaluateGameCurve(SimSecret.mark(1), 0.5)'],
+    ['EvaluateGameCurve', 'C_CurveUtil.EvaluateGameCurve(1, SimSecret.mark(0.5))'],
+  ];
+
+  const badDirs = [];
+  try {
+    const okRes = runSimulation({ addonDir: dir, strictMode: true, quiet: true });
+    assert.equal(okRes.hadErrors, false, `valid C_CurveUtil usage failed: ${okRes.errors.join('; ')}`);
+
+    for (const [method, expr] of secretCalls) {
+      const badDir = makeTempAddon({ 'BadCurve.lua': `${expr}\n` });
+      badDirs.push(badDir);
+      const res = runSimulation({ addonDir: badDir, strictMode: true, quiet: true });
+      assert.equal(res.hadErrors, true, `${expr} should fail in strict mode`);
+      const expected = `Secret values are only allowed during untainted execution for ${method}`;
+      assert.ok(
+        res.errors.some((e) => e.includes(expected)),
+        `expected "${expected}" for ${expr}, got: ${res.errors.join('; ')}`
+      );
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    for (const badDir of badDirs) fs.rmSync(badDir, { recursive: true, force: true });
+  }
+});
+
+test('strict GameTooltip rejects Midnight-removed OnTooltipSet* scripts and allows retained ones', () => {
+  const okDir = makeTempAddon({
+    'TooltipOk.lua': [
+      'assert(GameTooltip:HasScript("OnTooltipCleared") == true)',
+      'assert(GameTooltip:HasScript("OnTooltipAddMoney") == true)',
+      'assert(GameTooltip:HasScript("OnTooltipSetDefaultAnchor") == true)',
+      'for _, removed in ipairs({"OnTooltipSetUnit", "OnTooltipSetItem", "OnTooltipSetSpell", "OnTooltipSetEquipmentSet"}) do',
+      '  assert(GameTooltip:HasScript(removed) == false, removed .. " should not exist on GameTooltip")',
+      'end',
+      'GameTooltip:HookScript("OnTooltipCleared", function() end)',
+      'GameTooltip:HookScript("OnTooltipAddMoney", function() end)',
+      'GameTooltip:HookScript("OnTooltipSetDefaultAnchor", function() end)',
+    ].join('\n'),
+  });
+  const badDir = makeTempAddon({
+    'TooltipBad.lua': [
+      'GameTooltip:HookScript("OnTooltipSetItem", function() end)',
+      'GameTooltip:HookScript("OnTooltipSetSpell", function() end)',
+    ].join('\n'),
+  });
+
+  try {
+    const okRes = runSimulation({ addonDir: okDir, strictMode: true, quiet: true });
+    assert.equal(okRes.hadErrors, false, `retained tooltip scripts failed: ${okRes.errors.join('; ')}`);
+
+    const badRes = runSimulation({ addonDir: badDir, strictMode: true, quiet: true });
+    assert.equal(badRes.hadErrors, true);
+    assert.ok(badRes.errors.some((e) => e.includes('HookScript("OnTooltipSetItem")') && e.includes('not a valid script')));
+    assert.ok(badRes.errors.some((e) => e.includes('HookScript("OnTooltipSetSpell")') && e.includes('not a valid script')));
+    // Ensure clean ASCII diagnostic text (no mojibake).
+    assert.ok(badRes.errors.every((e) => !/[^\x00-\x7F]/.test(e)), `non-ASCII error output: ${badRes.errors.join('; ')}`);
+  } finally {
+    fs.rmSync(okDir, { recursive: true, force: true });
+    fs.rmSync(badDir, { recursive: true, force: true });
+  }
+});
+
+test('wow-addon-release resolves dist/bin/wow-secret-lint.js ahead of legacy entrypoint and gates on exit code', () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'was-release-'));
+  const addonDir = path.join(workspace, 'MyAddon');
+  const lintDist = path.join(workspace, 'wow-secret-lint', 'dist', 'bin', 'wow-secret-lint.js');
+  const lintLegacy = path.join(workspace, 'wow-secret-lint', 'bin', 'wow-secret-lint.mjs');
+
+  try {
+    fs.mkdirSync(addonDir, { recursive: true });
+    assert.equal(resolveLinterPath(addonDir), null);
+
+    fs.mkdirSync(path.dirname(lintLegacy), { recursive: true });
+    fs.writeFileSync(lintLegacy, 'console.log("0 errors, 0 warnings"); process.exit(0);\n', 'utf8');
+    assert.equal(resolveLinterPath(addonDir), lintLegacy);
+
+    fs.mkdirSync(path.dirname(lintDist), { recursive: true });
+    fs.writeFileSync(lintDist, 'console.log("0 errors, 0 warnings"); process.exit(0);\n', 'utf8');
+    assert.equal(resolveLinterPath(addonDir), lintDist);
+
+    const cleanGate = runNodeGate(lintDist, ['.'], addonDir);
+    assert.equal(cleanGate.status, 0);
+    assert.match(cleanGate.output, /0 errors/);
+
+    const failScript = path.join(workspace, 'fail-lint.js');
+    fs.writeFileSync(failScript, 'console.error("1 error"); process.exit(1);\n', 'utf8');
+    const failGate = runNodeGate(failScript, ['.'], addonDir);
+    assert.equal(failGate.status, 1);
+    assert.match(failGate.output, /1 error/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
   }
 });

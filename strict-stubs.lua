@@ -1,4 +1,4 @@
--- strict-stubs.lua ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â API stubs that VALIDATE calls against real client behavior.
+-- strict-stubs.lua - API stubs that VALIDATE calls against real client behavior.
 --
 -- The sim's original stubs accepted everything (permissive). The live test proved
 -- this is the wrong default: GameTooltip:HookScript("OnTooltipSetUnit", ...) was
@@ -41,12 +41,11 @@ local VALID_SCRIPTS = {
     MessageFrame = { "OnHyperlinkClick", "OnHyperlinkEnter", "OnHyperlinkLeave" },
     SimpleHTML = { "OnHyperlinkClick", "OnHyperlinkEnter", "OnHyperlinkLeave" },
     GameTooltip = {
-        -- Midnight+ tooltip system: OnTooltipSetUnit may NOT be available
-        "OnTooltipCleared", "OnTooltipAddMoney",
-        "OnTooltipSetItem", "OnTooltipSetSpell", "OnTooltipSetDefaultAnchor",
-        -- OnTooltipSetUnit is NOT in this list: it was removed in Midnight's
-        -- tooltip rewrite and HookScript will error if it doesn't exist.
-        -- To detect if it's available: GameTooltip:HasScript("OnTooltipSetUnit")
+        -- Midnight+ tooltip system: OnTooltipSetUnit, OnTooltipSetItem,
+        -- OnTooltipSetSpell, and OnTooltipSetEquipmentSet were removed in
+        -- Midnight's tooltip rewrite and SetScript/HookScript will error.
+        -- To detect availability: GameTooltip:HasScript(name)
+        "OnTooltipCleared", "OnTooltipAddMoney", "OnTooltipSetDefaultAnchor",
     },
 }
 
@@ -98,7 +97,7 @@ local function strict_create_frame(kind, name, parent, template)
     f.SetScript = function(self, script_name, fn)
         if not valid_scripts[script_name] then
             SIM_ERRORS[#SIM_ERRORS + 1] = string.format(
-                "STRICT: %s:SetScript(%q) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â %q is not a valid script for %s (has it been removed in this client?)",
+                "STRICT: %s:SetScript(%q) - %q is not a valid script for %s (has it been removed in this client?)",
                 self._name, script_name or "?", script_name or "?", self._kind)
             return
         end
@@ -108,7 +107,7 @@ local function strict_create_frame(kind, name, parent, template)
     f.HookScript = function(self, script_name, fn)
         if not valid_scripts[script_name] then
             SIM_ERRORS[#SIM_ERRORS + 1] = string.format(
-                "STRICT: %s:HookScript(%q) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â %q is not a valid script for %s (has it been removed in this client?)",
+                "STRICT: %s:HookScript(%q) - %q is not a valid script for %s (has it been removed in this client?)",
                 self._name, script_name or "?", script_name or "?", self._kind)
             return
         end
@@ -151,7 +150,7 @@ local function strict_create_frame(kind, name, parent, template)
 
     f.RegisterEvent = function(self, event)
         if not KNOWN_EVENTS[event] then
-            -- don't error on unknown events ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â Blizzard adds new ones ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â but log it
+            -- don't error on unknown events - Blizzard adds new ones - but log it
             SIM_LOG[#SIM_LOG + 1] = "[strict] unknown event registered: " .. tostring(event) .. " (may be new in this client)"
         end
         self._events[event] = true
@@ -168,7 +167,7 @@ local function strict_create_frame(kind, name, parent, template)
     f.IsVisible = function(self) return self._shown end
     f.SetSize = function(self, w, h)
         if type(w) ~= "number" or type(h) ~= "number" or w <= 0 or h <= 0 then
-            SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: " .. self._name .. ":SetSize(" .. tostring(w) .. "," .. tostring(h) .. ") ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â must be positive numbers"
+            SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: " .. self._name .. ":SetSize(" .. tostring(w) .. "," .. tostring(h) .. ") - must be positive numbers"
             return
         end
         self._size = {w = w, h = h}
@@ -196,12 +195,12 @@ local function strict_create_frame(kind, name, parent, template)
     f.SetFrameLevel = function() end
     f.SetScale = function(self, s)
         if type(s) ~= "number" or s <= 0 then
-            SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: " .. self._name .. ":SetScale(" .. tostring(s) .. ") ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â must be positive"
+            SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: " .. self._name .. ":SetScale(" .. tostring(s) .. ") - must be positive"
         end
     end
     f.SetAlpha = function(self, a)
         if type(a) ~= "number" or a < 0 or a > 1 then
-            SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: " .. self._name .. ":SetAlpha(" .. tostring(a) .. ") ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â must be in [0,1]"
+            SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: " .. self._name .. ":SetAlpha(" .. tostring(a) .. ") - must be in [0,1]"
         end
         self._alpha = a
     end
@@ -240,7 +239,7 @@ local function strict_create_frame(kind, name, parent, template)
         local fs = { _text = "", _shown = false, _points = {} }
         fs.SetText = function(s, t)
             if type(t) ~= "string" and type(t) ~= "number" then
-                SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: " .. self._name .. ":SetText(" .. type(t) .. ") ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â expected string or number"
+                SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: " .. self._name .. ":SetText(" .. type(t) .. ") - expected string or number"
             end
             -- SimSecret is defined later in this file; resolved at call time.
             -- A marked value stores its display text: SetText is the display sink.
@@ -252,7 +251,7 @@ local function strict_create_frame(kind, name, parent, template)
         fs.SetFontObject = function() end
         fs.SetTextColor = function(s, r, g, b, a)
             if type(r) ~= "number" or r < 0 or r > 1 then
-                SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: " .. self._name .. ":SetTextColor r=" .. tostring(r) .. " ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â must be in [0,1]"
+                SIM_ERRORS[#SIM_ERRORS + 1] = "STRICT: " .. self._name .. ":SetTextColor r=" .. tostring(r) .. " - must be in [0,1]"
             end
         end
         fs.SetJustifyH = function() end
@@ -296,7 +295,7 @@ end
 -- install strict CreateFrame
 StrictCreateFrame = strict_create_frame
 
--- strict GameTooltip: does NOT list OnTooltipSetUnit as hookable
+-- strict GameTooltip: excludes Midnight-removed OnTooltipSet* scripts
 -- (matches the Midnight+ tooltip system behavior on Forever build 70338)
 StrictGameTooltip = strict_create_frame("GameTooltip", "GameTooltip")
 StrictGameTooltip.AddLine = function(self, text)
@@ -316,15 +315,16 @@ StrictGameTooltip.SetOwner = function() end
 -- Forever build 70338 across ClearCombatText 0.3.1-0.3.5:
 --   arithmetic on a secret        -> ERRORS here, exactly like live
 --   tostring(secret)              -> allowed, result KEEPS the marker
---   tonumber(secret)              -> launders to a clean number
+--   tonumber(secret)              -> launders secret strings; secret numbers stay secret
 --   secret .. x                   -> allowed (wiki-blessed), result keeps the marker
 --   secret == nil / ~= nil        -> allowed (documented nil-check)
 --   SetText(secret-marked string) -> allowed (display is a sanctioned sink)
 --   type(secret)                  -> reports the underlying type, like live
--- Two live behaviors Lua 5.1 cannot intercept on tables and stay the linter's
--- job (wow-secret-lint WSL004/WSL002 model them statically):
---   #secret                       -> errors in game; raw length here
---   secret OP value (compare)     -> errors in game; silent inequality here
+--   #secret                       -> ERRORS here via __len, like live
+--   secret < / <= / > / >= value  -> ERRORS here via __lt / __le, like live
+--   secret(), secret[k], secret[k] = v -> ERRORS here via __call / __index / __newindex
+-- Note: Lua cannot trap == / ~= on tables of mismatched identity, so equality
+-- compares against secrets stay wow-secret-lint's static check (WSL002).
 
 local rawtostring, rawtonumber, rawtype = tostring, tonumber, type
 
@@ -438,7 +438,7 @@ local function track_fontstring(fs)
         fs.SetPoint = function(s, point, ...)
             if SimSecret.is(point) then
                 SIM_ERRORS[#SIM_ERRORS + 1] =
-                    "STRICT: SetPoint(point) received a secret value ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the live client rejects it with 'FontString SetPoint(): Usage:'. Recompute the position instead of reading back GetPoint from a widget that displayed secret text."
+                    "STRICT: SetPoint(point) received a secret value - the live client rejects it with 'FontString SetPoint(): Usage:'. Recompute the position instead of reading back GetPoint from a widget that displayed secret text."
             end
             return rawSetPoint(s, point, ...)
         end
@@ -494,7 +494,7 @@ C_CombatText = {
 }
 
 -- secrets sweep: fire COMBAT_TEXT_UPDATE across known types, unknown types and
--- rounds, so every payload shape flows through the addon's handler ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â and the
+-- rounds, so every payload shape flows through the addon's handler - and the
 -- same payload repeats on the same type often enough to hit consolidation.
 function sim_run_secret_sweep()
     local mtypes = {
@@ -512,7 +512,7 @@ end
 -- ---------------------------------------------------------------------------
 -- Auction House emulation (strict mode): forever-layout replicate data
 -- The live client's GetReplicateItemInfo returns [3]=count, [10]=buyout,
--- [17]=itemID, [18]=loaded ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¿Ãƒâ€šÃ‚Â½ positions Auctionator reads on this build.
+-- [17]=itemID, [18]=loaded - positions Auctionator reads on this build.
 C_AuctionHouse = C_AuctionHouse or {}
 local SIM_AH_ROWS = {}
 SimAH = { seed = {} }
@@ -895,6 +895,137 @@ Enum = Enum or {}
 Enum.AuctionHouseSortOrder = Enum.AuctionHouseSortOrder or {
     Bid = 0, Buyout = 1, Price = 1, Name = 2, Quantity = 3, TimeLeft = 4,
 }
+Enum.LuaCurveType = Enum.LuaCurveType or {
+    Linear = 0, Step = 1,
+}
+
+-- ---------------------------------------------------------------------------
+-- C_CurveUtil, CreateColor, LuaColorCurveObject, and LuaCurveObject contracts.
+-- Blizzard marks EvaluateColorFromBoolean and EvaluateColorValueFromBoolean as
+-- AllowedWhenTainted, while curve mutation/evaluation APIs (AddPoint, Evaluate,
+-- EvaluateUnpacked, EvaluateGameCurve, SetType) are AllowedWhenUntainted.
+
+CreateColor = function(r, g, b, a)
+    local c = { r = r, g = g, b = b, a = a == nil and 1 or a }
+    function c:GetRGBA() return self.r, self.g, self.b, self.a end
+    function c:GetRGB() return self.r, self.g, self.b end
+    function c:GetRGBAsBytes()
+        return math.floor(self.r * 255 + 0.5),
+            math.floor(self.g * 255 + 0.5),
+            math.floor(self.b * 255 + 0.5),
+            math.floor(self.a * 255 + 0.5)
+    end
+    return c
+end
+
+local function reject_secret_curve_arg(method, ...)
+    for i = 1, select("#", ...) do
+        if SimSecret.is(select(i, ...)) then
+            -- Level 3 skips this helper and the curve method to point at the caller.
+            error("Secret values are only allowed during untainted execution for " .. method, 3)
+        end
+    end
+end
+
+local function unpack_color(c)
+    if rawtype(c) == "table" and not SimSecret.is(c) then
+        if rawtype(c.GetRGBA) == "function" then
+            return c:GetRGBA()
+        end
+        return c.r or 0, c.g or 0, c.b or 0, c.a == nil and 1 or c.a
+    end
+    return 0, 0, 0, 1
+end
+
+local function eval_curve_points(points, curve_type, x, is_color)
+    local n = #points
+    if n == 0 then return nil end
+    if x <= points[1].x then return points[1].y end
+    if x >= points[n].x then return points[n].y end
+    for i = 1, n - 1 do
+        local p0, p1 = points[i], points[i + 1]
+        if x >= p0.x and x < p1.x then
+            if curve_type == Enum.LuaCurveType.Step then
+                return p0.y
+            end
+            local span = p1.x - p0.x
+            local t = span == 0 and 0 or (x - p0.x) / span
+            if is_color then
+                local r0, g0, b0, a0 = unpack_color(p0.y)
+                local r1, g1, b1, a1 = unpack_color(p1.y)
+                return CreateColor(
+                    r0 + (r1 - r0) * t,
+                    g0 + (g1 - g0) * t,
+                    b0 + (b1 - b0) * t,
+                    a0 + (a1 - a0) * t
+                )
+            end
+            return p0.y + (p1.y - p0.y) * t
+        end
+    end
+    return points[n].y
+end
+
+local function new_curve(is_color)
+    local curve = { _type = Enum.LuaCurveType.Linear, _points = {} }
+    function curve:SetType(t)
+        reject_secret_curve_arg("SetType", t)
+        self._type = t
+    end
+    function curve:GetType()
+        return self._type
+    end
+    function curve:AddPoint(x, y)
+        reject_secret_curve_arg("AddPoint", x, y)
+        for _, p in ipairs(self._points) do
+            if p.x == x then
+                p.y = y
+                return
+            end
+        end
+        self._points[#self._points + 1] = { x = x, y = y }
+        table.sort(self._points, function(a, b) return a.x < b.x end)
+    end
+    function curve:Evaluate(x)
+        reject_secret_curve_arg("Evaluate", x)
+        return eval_curve_points(self._points, self._type, x, is_color)
+    end
+    if is_color then
+        function curve:EvaluateUnpacked(x)
+            reject_secret_curve_arg("EvaluateUnpacked", x)
+            local c = eval_curve_points(self._points, self._type, x, true)
+            if not c then return nil end
+            return unpack_color(c)
+        end
+    end
+    function curve:ClearPoints()
+        self._points = {}
+    end
+    function curve:GetPointCount()
+        return #self._points
+    end
+    return curve
+end
+
+local function eval_from_boolean(flag, onTrue, onFalse)
+    -- Use explicit if: Lua's (cond and false or flag) leaks the truthy secret table.
+    local v = flag
+    if SimSecret.is(flag) then
+        v = rawget(flag, "__value")
+    end
+    if v then return onTrue end
+    return onFalse
+end
+
+C_CurveUtil = C_CurveUtil or {}
+C_CurveUtil.CreateColorCurve = function() return new_curve(true) end
+C_CurveUtil.CreateCurve = function() return new_curve(false) end
+C_CurveUtil.EvaluateColorFromBoolean = eval_from_boolean
+C_CurveUtil.EvaluateColorValueFromBoolean = eval_from_boolean
+C_CurveUtil.EvaluateGameCurve = function(curveID, x)
+    reject_secret_curve_arg("EvaluateGameCurve", curveID, x)
+    return 0
+end
 
 -- C_Timer.NewTimer: one-shot timers (toast auto-hide)
 C_Timer.NewTimer = function(sec, fn)
